@@ -1,10 +1,10 @@
 {
   "name": "cloud-memory-sync",
-  "version": "0.2.0",
-  "description": "Share Claude Code memory across your Macs and archive every session to iCloud Drive (or any synced folder), then search past sessions from any machine with the recall skill.",
+  "version": "0.3.0",
+  "description": "Same memory on every computer and account: keep Claude Code's memory and sessions in your own cloud folder (iCloud Drive, Google Drive, Dropbox, OneDrive) and search past work from anywhere.",
   "author": { "name": "Nicolò Calcagno" },
   "homepage": "https://github.com/NicoCalcagno/cloud-memory-sync",
   "repository": "https://github.com/NicoCalcagno/cloud-memory-sync",
   "license": "MIT",
-  "keywords": ["memory", "sync", "icloud", "sessions", "history"]
+  "keywords": ["memory", "sync", "icloud", "google-drive", "dropbox", "onedrive", "windows", "sessions", "history"]
 }

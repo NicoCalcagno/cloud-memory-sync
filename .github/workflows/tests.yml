@@ -11,6 +11,9 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
         python: ["3.9", "3.x"]
+        exclude:  # no longer available on this runner
+          - os: ubuntu-latest
+            python: "3.9"
     runs-on: ${{ matrix.os }}
     defaults:
       run:

@@ -1,12 +1,15 @@
 ---
 name: recall
-description: Search and read past Claude Code sessions from every machine the user owns (archived by cloud-memory-sync in iCloud Drive or another synced folder). Use whenever the user refers to earlier work that is not in this conversation or in memory — "do you remember…", "ricordi…", "what did we do about X", "l'altra volta", "on my other computer / sull'altro PC", "last week we created…" — before saying you don't know. Also use to check what was decided or created in a previous session.
+description: Search and read past Claude Code sessions from every machine the user owns (archived by cloud-memory-sync in a synced cloud folder). Use whenever the user refers to earlier work that is not in this conversation or in memory — "do you remember…", "ricordi…", "what did we do about X", "l'altra volta", "on my other computer / sull'altro PC", "last week we created…" — before saying you don't know. Also use to check what was decided or created in a previous session.
 ---
 
 # Recall past sessions
 
 Archived sessions from all of the user's machines are searchable with the
 plugin's script. Never say "I don't remember" before searching.
+
+On Windows, if `python3` is missing or opens the Microsoft Store, use `py -3` or
+`python` in the commands below.
 
 ## 1. Search
 
@@ -55,5 +58,5 @@ be several megabytes.
   memory links.
 - `ccsync.py sync`: run a sync now (it also runs on its own when a session ends).
 - "Not configured": the user must run `ccsync.py setup` once on this machine.
-- A machine missing from the results has not synced yet, or iCloud has not
-  finished downloading: ask the user to open Finder on the sync folder.
+- A machine missing from the results has not synced yet, or the cloud drive
+  has not finished downloading: ask the user to check the sync folder.

@@ -327,7 +327,7 @@ def merge_memory_index(src: Path, dst: Path) -> bool:
 def merge_dir(src: Path, dst: Path, machine: str) -> list[str]:
     """Merge src into dst without losing anything. Returns conflict descriptions."""
     conflicts: list[str] = []
-    for path in sorted(src.rglob("*")):
+    for path in sorted(src.rglob("*"), key=str):  # Path sorting ignores case on Windows
         if not path.is_file() or path.name in IGNORED_NAMES:
             continue
         rel = path.relative_to(src)

@@ -1,14 +1,21 @@
 # cloud-memory-sync
 
-A Claude Code plugin for people who use Claude Code on more than one Mac.
+[![tests](https://github.com/NicoCalcagno/cloud-memory-sync/actions/workflows/tests.yml/badge.svg)](https://github.com/NicoCalcagno/cloud-memory-sync/actions/workflows/tests.yml)
+
+**Different computers, different accounts, the same memory.** A Claude Code
+plugin that keeps Claude's memory and your past sessions in a cloud folder you
+own.
 
 Claude Code keeps its auto memory and session history on the machine where
-they were written (`~/.claude/projects/…`). Work done on your laptop is
-invisible on your desktop, even with the same account. This plugin fixes that
-with a folder you already sync — iCloud Drive by default:
+they were written (`~/.claude/projects/…`). Change computer and Claude starts
+from zero. This plugin puts them in a folder you already sync: iCloud Drive,
+Google Drive, Dropbox, OneDrive or any other.
+
+It works on local files only, so it does not matter which Claude account each
+computer is signed in to. What the computers must share is the cloud folder.
 
 - **Shared memory.** Each project's `memory/` folder is moved to the synced
-  folder and replaced by a symlink, so every machine reads and writes the same
+  folder and replaced by a link, so every machine reads and writes the same
   memory files.
 - **Session archive.** When a session ends, every new or changed session
   transcript (with its subagent and tool-result files) is copied, unchanged,
@@ -21,10 +28,25 @@ with a folder you already sync — iCloud Drive by default:
 No server, no account, no dependency: Python 3 standard library and a synced
 folder.
 
+This is an independent project, not affiliated with Anthropic.
+
+## What has been tested
+
+| | State |
+|---|---|
+| macOS + iCloud Drive | In daily use |
+| Windows | **Beta.** Automated tests pass on real Windows machines; not yet used day to day |
+| Linux | Automated tests pass; not yet used day to day |
+| Google Drive, Dropbox, OneDrive | The folder is found for you, but not yet tried with the real services |
+
+If you try one of the last three rows, please
+[open an issue](https://github.com/NicoCalcagno/cloud-memory-sync/issues) and
+say how it went.
+
 ## How it works
 
 ```
-<sync root>/                      default: iCloud Drive/ClaudeSync
+<sync root>/                      a ClaudeSync folder in your cloud drive
 ├── memory/<project-key>/         shared; ~/.claude/projects/<key>/memory → here
 ├── archive/<machine>/<project-key>/<session>.jsonl  (+ <session>/ folder)
 └── index/<machine>.jsonl         one line per archived session
@@ -47,32 +69,57 @@ folder.
 
 ## Install
 
-On every Mac:
+You need Python 3.9 or later and, on Windows,
+[Git for Windows](https://git-scm.com/downloads/win): Claude Code uses its Git
+Bash to run the sync when a session ends.
+
+On every computer:
 
 ```sh
 claude plugin marketplace add NicoCalcagno/cloud-memory-sync
 claude plugin install cloud-memory-sync@cloud-memory-sync
-python3 ~/.claude/plugins/marketplaces/cloud-memory-sync/scripts/ccsync.py setup
+```
+
+Then run the setup once. macOS and Linux:
+
+```sh
+python3 ~/.claude/plugins/marketplaces/cloud-memory-sync/scripts/ccsync.py setup --drive icloud
+```
+
+Windows (PowerShell):
+
+```powershell
+py -3 "$HOME\.claude\plugins\marketplaces\cloud-memory-sync\scripts\ccsync.py" setup --drive onedrive
 ```
 
 **`setup` copies your whole session history to the synced folder.** To leave
 some projects out, name them in that first command (see
 [Excluding projects](#excluding-projects)).
 
-`setup` writes `~/.config/cloud-memory-sync/config.json`, links memory and
-copies the whole session history once. Options:
+Options:
 
-- `--root <folder>`: another synced folder (Dropbox, OneDrive, a NAS…).
-- `--machine <name>`: name of this machine (default: `LocalHostName`). Every
+- `--drive icloud|gdrive|dropbox|onedrive`: finds that service's folder and
+  uses `ClaudeSync` inside it. Default: `icloud`.
+- `--root <folder>`: any other synced folder (a NAS, Syncthing…), or when
+  `--drive` finds none or more than one.
+- `--machine <name>`: name of this machine (default: its host name). Every
   machine needs its own name: setup refuses a name another machine already
   uses in the sync folder.
 - `--reuse-name`: accept that name anyway, when you set up the same machine
   again.
 - `--exclude <folder>`: leave a project out; repeat it for more than one.
 
-Then, in Finder, right-click the `ClaudeSync` folder in iCloud Drive and choose
-**Keep Downloaded**. Otherwise macOS may evict files to free space and Claude
-will not find them.
+The settings are saved in `~/.config/cloud-memory-sync/config.json`.
+
+**Keep the `ClaudeSync` folder available offline**, or Claude may not find the
+files:
+
+- iCloud Drive: right-click the folder, **Keep Downloaded** (macOS) or
+  **Always keep on this device** (Windows).
+- OneDrive: **Always keep on this device**. Dropbox: **Make available offline**.
+- Google Drive: **Available offline**. On Windows its default virtual drive
+  (`G:`) may not accept the memory link: setup then leaves your memory as it
+  was and says so. Switch Google Drive to **Mirror files** and run setup again.
 
 ## Use
 
@@ -118,7 +165,8 @@ ccsync.py exclude --remove ~/Clients/acme     # sync it again
 
 - **Project paths must match.** Claude Code names project folders after the
   absolute path. `~/Code/app` matches across machines (even with different
-  user names); `~/Code/app` and `~/Projects/app` do not.
+  user names, or between Windows and macOS); `~/Code/app` and `~/Projects/app`
+  do not.
 - **Resuming sessions.** The archive is for reading and searching. It does not
   make `claude --resume` show other machines' sessions.
 - **Privacy.** Transcripts are copied unchanged, including whatever passed
@@ -126,9 +174,15 @@ ccsync.py exclude --remove ~/Clients/acme     # sync it again
   your synced folder lives: decide whether that is acceptable for your work, and
   [exclude](#excluding-projects) the projects for which it is not.
 - **Simultaneous memory edits.** Two machines editing the same memory file
-  at the same moment may produce an iCloud conflict copy (`name 2.md`).
-- macOS only for now (it uses `scutil` for the default machine name; the rest
-  is portable).
+  at the same moment may produce a conflict copy made by the cloud service (`name 2.md`).
+- **Work and personal accounts.** With different accounts on different
+  computers, what Claude learned under one is read under the other. If they
+  must stay apart, exclude those projects.
+- **Changing cloud drive.** Memory already linked keeps pointing to the old
+  folder. Put the memory folders back first (see [Uninstall](#uninstall)), then
+  run setup with the new drive.
+- **Windows without Git for Windows.** The sync does not run when a session
+  ends: run `ccsync.py sync` yourself.
 
 ## Uninstall
 
@@ -136,8 +190,19 @@ ccsync.py exclude --remove ~/Clients/acme     # sync it again
 claude plugin uninstall cloud-memory-sync@cloud-memory-sync
 ```
 
-Memory folders stay symlinked to the synced folder. To bring one back:
-`rm <project>/memory && cp -R "<sync root>/memory/<key>" <project>/memory`.
+Memory folders stay linked to the synced folder. To bring one back, remove the
+link and copy the files:
+
+```sh
+# macOS, Linux
+rm <project>/memory && cp -R "<sync root>/memory/<key>" <project>/memory
+```
+
+```powershell
+# Windows: rmdir removes the link, not the files it points to
+cmd /c rmdir "<project>\memory"
+Copy-Item -Recurse "<sync root>\memory\<key>" "<project>\memory"
+```
 
 ## Development
 

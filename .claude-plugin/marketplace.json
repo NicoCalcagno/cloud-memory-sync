@@ -1,6 +1,6 @@
 {
   "name": "cloud-memory-sync",
-  "description": "Share Claude Code memory and session history across machines through iCloud Drive or any synced folder.",
+  "description": "Keep Claude Code's memory and session history in your own cloud folder, shared by all your computers and accounts.",
   "owner": { "name": "Nicolò Calcagno" },
   "plugins": [
     {
