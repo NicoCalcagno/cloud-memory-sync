@@ -63,7 +63,7 @@ say how it went.
   replaced by `HOME`: `-Users-alice-Code-app` becomes `HOME-Code-app`, which
   maps to `-Users-bob-Code-app` on a machine where you are `bob`.
 - **Nothing is deleted.** Before a local memory folder is replaced by a
-  symlink it is moved to `~/.claude/cloud-sync-backups/<timestamp>/`. When two
+  link it is moved to `~/.claude/cloud-sync-backups/<timestamp>/`. When two
   machines have different versions of the same memory file, the second one is
   kept next to it as `<name>.<machine>.md`; `MEMORY.md` index lines are merged.
 
