@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """cloud-memory-sync — share Claude Code memory and archive sessions across
-machines through a synced folder (iCloud Drive by default).
+machines through a synced folder (iCloud Drive, Google Drive, Dropbox, OneDrive…).
 
 Layout inside the sync root:
 
@@ -14,7 +14,7 @@ files, so two machines never edit the same archive file. Memory is the only
 shared, writable area.
 
 Project keys are Claude Code's folder names under ~/.claude/projects with the
-home directory replaced by "HOME", so the same project matches on two Macs
+home directory replaced by "HOME", so the same project matches on two machines
 even when the user names differ.
 
 Standard library only.
@@ -22,25 +22,35 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import filecmp
 import json
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+WINDOWS = os.name == "nt"
 HOME_TOKEN = "HOME"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 RESULT_RE = re.compile(r"^\s*result:\s*(.+)$", re.M | re.I)
 TAG_BLOCK_RE = re.compile(r"<([A-Za-z_][\w-]*)\b[^>]*>.*?</\1>", re.S)
 IGNORED_NAMES = {".DS_Store"}
-DEFAULT_ROOT = "~/Library/Mobile Documents/com~apple~CloudDocs/ClaudeSync"
+SYNC_FOLDER = "ClaudeSync"
+DRIVES = ("icloud", "gdrive", "dropbox", "onedrive")
+# Google Drive translates the name of its main folder.
+GDRIVE_NAMES = ("My Drive", "Il mio Drive", "Mi unidad", "Mon Drive", "Meine Ablage", "Meu Drive")
 
 
 # --------------------------------------------------------------------------
@@ -100,13 +110,48 @@ def default_machine() -> str:
     return safe_name(name or socket.gethostname().split(".")[0])
 
 
+def find_drive(name: str, home: Path) -> list[Path]:
+    """Folders of a cloud service on this machine, most likely first."""
+    cloud = home / "Library" / "CloudStorage"
+    found: list[Path] = []
+    if name == "icloud":
+        found = [home / "Library" / "Mobile Documents" / "com~apple~CloudDocs", home / "iCloudDrive"]
+    elif name == "gdrive":
+        bases = sorted(cloud.glob("GoogleDrive-*")) + [home]
+        if WINDOWS:
+            bases += [Path(f"{letter}:/") for letter in "GDEFHIJKLMNOPQRSTUVWXYZ"]
+        found = [base / n for base in bases for n in GDRIVE_NAMES] + [home / "Google Drive"]
+    elif name == "dropbox":
+        infos = [home / ".dropbox" / "info.json"]
+        infos += [Path(os.environ[v]) / "Dropbox" / "info.json"
+                  for v in ("LOCALAPPDATA", "APPDATA") if os.environ.get(v)]
+        for info in infos:  # written by Dropbox to tell other programs where its folder is
+            try:
+                found += [Path(a["path"]) for a in json.loads(info.read_text(encoding="utf-8")).values()]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+        found += [home / "Dropbox"] + sorted(cloud.glob("Dropbox*"))
+    elif name == "onedrive":
+        found = [Path(os.environ[v]) for v in ("OneDriveConsumer", "OneDriveCommercial", "OneDrive")
+                 if os.environ.get(v)]
+        found += sorted(cloud.glob("OneDrive*")) + [home / "OneDrive"]
+    out: list[Path] = []
+    for path in found:
+        try:
+            if path.is_dir() and not any(os.path.samefile(path, o) for o in out):
+                out.append(path)
+        except OSError:
+            continue
+    return out
+
+
 def load_ctx(quiet: bool = False) -> Ctx | None:
     home = Path.home()
     claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude")).expanduser()
     cfg_file = config_path(home)
     if not cfg_file.exists():
         return None
-    cfg = json.loads(cfg_file.read_text())
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
     return Ctx(home=home, claude_dir=claude_dir,
                root=Path(cfg["root"]).expanduser(),
                machine=safe_name(cfg["machine"]), quiet=quiet,
@@ -124,9 +169,11 @@ def encode_path(path: Path | str) -> str:
 
 def portable_key(local_key: str, home: Path) -> str:
     hk = encode_path(home)
-    if local_key == hk:
+    # Windows paths ("C--Users-bob") ignore case, and the drive letter may come in either.
+    fold = str.casefold if re.match(r"[A-Za-z]--", hk) else str
+    if fold(local_key) == fold(hk):
         return HOME_TOKEN
-    if local_key.startswith(hk + "-"):
+    if fold(local_key).startswith(fold(hk) + "-"):
         return HOME_TOKEN + local_key[len(hk):]
     return local_key
 
@@ -162,25 +209,80 @@ def display_cwd(cwd: str | None, home: Path) -> str:
     if not cwd:
         return "?"
     h = str(home)
-    return "~" + cwd[len(h):] if cwd == h or cwd.startswith(h + "/") else cwd
+    if cwd == h or cwd.startswith(h + os.sep):
+        rest = cwd[len(h):]
+        return "~" + (rest.replace("\\", "/") if WINDOWS else rest)
+    return cwd
 
 
 # --------------------------------------------------------------------------
 # File helpers
 # --------------------------------------------------------------------------
 
+def replace_file(tmp: Path, dst: Path) -> None:
+    """os.replace, retried on Windows, where a cloud client may hold dst open for a moment."""
+    for attempt in range(5):
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if not WINDOWS or attempt == 4:
+                tmp.unlink()
+                raise
+            time.sleep(0.2 * (attempt + 1))
+
+
+def try_lock(handle) -> bool:
+    """Take an exclusive lock without waiting; it is released when the file is closed."""
+    try:
+        if fcntl:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def is_link(path: Path) -> bool:
+    """True for a symlink or a Windows junction, even if its target is missing."""
+    if path.is_symlink():
+        return True
+    if not WINDOWS:
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
+def link_dir(link: Path, target: Path) -> None:
+    """Link a folder: a junction on Windows (symlinks need admin rights there), else a symlink."""
+    if WINDOWS:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    try:
+        os.listdir(link)
+    except OSError:  # e.g. a junction to a virtual drive that does not support it
+        (os.rmdir if WINDOWS else os.unlink)(link)
+        raise
+
+
 def atomic_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.ccsync-tmp")
     shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
+    replace_file(tmp, dst)
 
 
 def atomic_write(dst: Path, text: str) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.ccsync-tmp")
-    tmp.write_text(text)
-    os.replace(tmp, dst)
+    tmp.write_bytes(text.encode("utf-8"))  # bytes: same line endings on every system
+    replace_file(tmp, dst)
 
 
 def copy_if_changed(src: Path, dst: Path) -> bool:
@@ -213,9 +315,9 @@ def sync_tree(src: Path, dst: Path) -> int:
 
 def merge_memory_index(src: Path, dst: Path) -> bool:
     """Append to dst the MEMORY.md lines of src that dst lacks. Returns True if changed."""
-    dst_lines = dst.read_text().splitlines()
+    dst_lines = dst.read_text(encoding="utf-8").splitlines()
     have = {line.strip() for line in dst_lines if line.strip()}
-    new = [line for line in src.read_text().splitlines() if line.strip() and line.strip() not in have]
+    new = [line for line in src.read_text(encoding="utf-8").splitlines() if line.strip() and line.strip() not in have]
     if not new:
         return False
     atomic_write(dst, "\n".join(dst_lines + new).rstrip("\n") + "\n")
@@ -254,7 +356,7 @@ def note_conflict_in_index(index: Path, rel: Path, alt_name: str, machine: str) 
     """List a conflicting copy in MEMORY.md, the file Claude loads, so it is not invisible."""
     line = (f"- [{rel.stem} (version from {machine})]({alt_name}) — conflicting copy of "
             f"{rel.name} from another machine: reconcile the two and delete this one")
-    lines = index.read_text().splitlines() if index.exists() else []
+    lines = index.read_text(encoding="utf-8").splitlines() if index.exists() else []
     if line not in lines:
         atomic_write(index, "\n".join(lines + [line]).rstrip("\n") + "\n")
 
@@ -271,7 +373,7 @@ def link_memory(ctx: Ctx) -> dict:
                 continue
             mem = proj / "memory"
             target = ctx.memory_root / portable_key(proj.name, ctx.home)
-            if mem.is_symlink():
+            if is_link(mem):
                 if mem.resolve() != target.resolve():
                     report["skipped"].append(f"{proj.name}: memory already points to {os.readlink(mem)}")
                 continue
@@ -283,7 +385,12 @@ def link_memory(ctx: Ctx) -> dict:
             backup.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(mem), str(backup))
             target.mkdir(parents=True, exist_ok=True)
-            mem.symlink_to(target, target_is_directory=True)
+            try:
+                link_dir(mem, target)
+            except OSError as e:
+                shutil.move(str(backup), str(mem))
+                report["skipped"].append(f"{proj.name}: cannot link to {target} ({e}); memory left as it was")
+                continue
             for c in merge_dir(backup, target, ctx.machine):
                 report["conflicts"].append(f"{target.name}/{c}")
             report["linked"].append(proj.name)
@@ -292,10 +399,14 @@ def link_memory(ctx: Ctx) -> dict:
     for target in sorted(p for p in ctx.memory_root.iterdir() if p.is_dir()):
         proj = ctx.projects / local_key(target.name, ctx.home)
         mem = proj / "memory"
-        if mem.exists() or mem.is_symlink() or is_excluded(proj.name, ctx):
+        if mem.exists() or is_link(mem) or is_excluded(proj.name, ctx):
             continue
         proj.mkdir(parents=True, exist_ok=True)
-        mem.symlink_to(target, target_is_directory=True)
+        try:
+            link_dir(mem, target)
+        except OSError as e:
+            report["skipped"].append(f"{proj.name}: cannot link to {target} ({e})")
+            continue
         report["created"].append(proj.name)
     if report["linked"]:
         report["backup"] = str(backup_root)
@@ -384,7 +495,7 @@ def summarize_session(path: Path) -> dict:
 def load_index(path: Path) -> dict[str, dict]:
     entries: dict[str, dict] = {}
     if path.exists():
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             try:
                 e = json.loads(line)
                 entries[e["session"]] = e
@@ -397,6 +508,7 @@ def archive_sessions(ctx: Ctx) -> dict:
     index_file = ctx.index_root / f"{ctx.machine}.jsonl"
     index = load_index(index_file)
     copied_sessions, copied_files = 0, 0
+    failed: list[str] = []
     if ctx.projects.is_dir():
         for proj in sorted(p for p in ctx.projects.iterdir() if p.is_dir()):
             if is_excluded(proj.name, ctx):
@@ -404,29 +516,31 @@ def archive_sessions(ctx: Ctx) -> dict:
             pkey = portable_key(proj.name, ctx.home)
             dest = ctx.my_archive / pkey
             for item in sorted(proj.iterdir()):
-                if item.is_file() and item.suffix == ".jsonl" and UUID_RE.match(item.stem):
-                    changed = copy_if_changed(item, dest / item.name)
-                    if changed or item.stem not in index:
-                        info = summarize_session(item)
-                        info.update(machine=ctx.machine, project=pkey,
-                                    archive=str((dest / item.name).relative_to(ctx.root)))
-                        index[item.stem] = info
-                    if changed:
-                        copied_sessions += 1
-                elif item.is_dir() and not item.is_symlink() and UUID_RE.match(item.name):
-                    copied_files += sync_tree(item, dest / item.name)
+                try:
+                    if item.is_file() and item.suffix == ".jsonl" and UUID_RE.match(item.stem):
+                        changed = copy_if_changed(item, dest / item.name)
+                        if changed or item.stem not in index:
+                            info = summarize_session(item)
+                            info.update(machine=ctx.machine, project=pkey,
+                                        archive=(dest / item.name).relative_to(ctx.root).as_posix())
+                            index[item.stem] = info
+                        if changed:
+                            copied_sessions += 1
+                    elif item.is_dir() and not is_link(item) and UUID_RE.match(item.name):
+                        copied_files += sync_tree(item, dest / item.name)
+                except OSError as e:  # one locked or unreadable file must not stop the others
+                    failed.append(f"{pkey}/{item.name}: {e}")
     ordered = sorted(index.values(), key=lambda e: e.get("ended") or "", reverse=True)
     atomic_write(index_file, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in ordered))
-    return {"sessions_copied": copied_sessions, "side_files_copied": copied_files, "indexed": len(index)}
+    return {"sessions_copied": copied_sessions, "side_files_copied": copied_files, "indexed": len(index),
+            "failed": failed}
 
 
 def run_sync(ctx: Ctx) -> dict:
     lock_path = ctx.claude_dir / "cloud-sync.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with open(lock_path, "a+") as lock:
+        if not try_lock(lock):
             ctx.log("Another sync is running; skipping.")
             return {"skipped": True}
         started = time.time()
@@ -555,6 +669,8 @@ def print_status(status: dict) -> None:
         print(f"  skipped: {s}")
     if mem.get("backup"):
         print(f"  backup of the original folders: {mem['backup']}")
+    for f in arch["failed"]:
+        print(f"  not copied, will retry at the next sync: {f}")
     print(f"Archive: {arch['sessions_copied']} sessions copied, {arch['side_files_copied']} side files, "
           f"{arch['indexed']} sessions in this machine's index ({status['seconds']}s).")
 
@@ -562,14 +678,25 @@ def print_status(status: dict) -> None:
 def cmd_setup(args) -> int:
     home = Path.home()
     cfg_file = config_path(home)
-    root = Path(args.root or DEFAULT_ROOT).expanduser()
-    machine = safe_name(args.machine or default_machine())
+    old_cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
+    previous = old_cfg.get("machine")
+    machine = safe_name(args.machine or previous or default_machine())
+    if args.root or (old_cfg.get("root") and not args.drive):
+        root = Path(args.root or old_cfg["root"]).expanduser()
+    else:
+        drive = args.drive or "icloud"
+        folders = find_drive(drive, home)
+        if len(folders) != 1:
+            print(f"No {drive} folder found on this machine." if not folders else
+                  f"More than one {drive} folder found:\n" + "\n".join(f"  {f}" for f in folders),
+                  file=sys.stderr)
+            print(f"Pass --root <synced folder>/{SYNC_FOLDER}, or --drive {'|'.join(DRIVES)}.", file=sys.stderr)
+            return 1
+        root = folders[0] / SYNC_FOLDER
     if not root.parent.exists():
         print(f"Sync folder parent does not exist: {root.parent}\n"
-              "Is iCloud Drive enabled? Pass --root to use another synced folder.", file=sys.stderr)
+              "Is the cloud drive running? Pass --root to use another synced folder.", file=sys.stderr)
         return 1
-    old_cfg = json.loads(cfg_file.read_text()) if cfg_file.exists() else {}
-    previous = old_cfg.get("machine")
     exclude = list(dict.fromkeys(old_cfg.get("exclude", [])
                                  + [normalize_exclude(p, home) for p in args.exclude]))
     taken = (root / "index" / f"{machine}.status.json").exists()
@@ -587,10 +714,32 @@ def cmd_setup(args) -> int:
         print(f"  excluded: {path}")
     print("First sync (it may take a while: the whole session history is copied)…")
     print_status(run_sync(load_ctx()))
+    if WINDOWS and not shutil.which("git"):
+        print("Git for Windows not found: Claude Code needs its Git Bash to run the sync when a session "
+              "ends.\nWithout it, run `ccsync.py sync` yourself.")
+    return 0
+
+
+def detach_sync() -> int:
+    """Run `sync --quiet` in a process that outlives Claude Code: it gives hooks about a second."""
+    claude_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")).expanduser()
+    cmd = [sys.executable, os.path.abspath(__file__), "sync", "--quiet"]
+    with open(claude_dir / "cloud-sync.log", "ab") as log:
+        opts: dict = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": log}
+        if not WINDOWS:
+            subprocess.Popen(cmd, start_new_session=True, **opts)
+            return 0
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen(cmd, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **opts)
+        except OSError:  # the parent's job object may forbid leaving it
+            subprocess.Popen(cmd, creationflags=flags, **opts)
     return 0
 
 
 def cmd_sync(args) -> int:
+    if args.detach:
+        return detach_sync()
     ctx = load_ctx(quiet=args.quiet)
     if ctx is None:
         if not args.quiet:
@@ -615,7 +764,7 @@ def cmd_exclude(args) -> int:
         exclude = list(dict.fromkeys(ctx.exclude + paths))
     if paths:
         cfg_file = config_path(ctx.home)
-        cfg = json.loads(cfg_file.read_text())
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
         cfg["exclude"] = exclude
         atomic_write(cfg_file, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
     print("Excluded projects:" if exclude else "No excluded projects.")
@@ -696,14 +845,14 @@ def cmd_status(args) -> int:
     if ctx.index_root.is_dir():
         for f in sorted(ctx.index_root.glob("*.jsonl")):
             st = ctx.index_root / f"{f.stem}.status.json"
-            last = json.loads(st.read_text()).get("finished") if st.exists() else "?"
+            last = json.loads(st.read_text(encoding="utf-8")).get("finished") if st.exists() else "?"
             print(f"  {f.stem}: {len(load_index(f))} sessions, last sync {last}")
     mems = sorted(p.name for p in ctx.memory_root.iterdir() if p.is_dir()) if ctx.memory_root.is_dir() else []
     print(f"shared memory folders: {len(mems)}")
     for name in mems:
         mem = ctx.projects / local_key(name, ctx.home) / "memory"
-        state = "linked" if mem.is_symlink() else ("LOCAL FOLDER (run sync)" if mem.exists() else "not linked")
-        if not mem.is_symlink() and is_excluded(local_key(name, ctx.home), ctx):
+        state = "linked" if is_link(mem) else ("LOCAL FOLDER (run sync)" if mem.exists() else "not linked")
+        if not is_link(mem) and is_excluded(local_key(name, ctx.home), ctx):
             state = "excluded"
         print(f"  {name}: {state}")
     return 0
@@ -713,8 +862,10 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="ccsync.py", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup", help="configure this machine and run the first sync")
-    s.add_argument("--root", help=f"synced folder (default: {DEFAULT_ROOT})")
-    s.add_argument("--machine", help="name of this machine (default: LocalHostName)")
+    where = s.add_mutually_exclusive_group()
+    where.add_argument("--drive", choices=DRIVES, help="cloud service whose folder to use (default: icloud)")
+    where.add_argument("--root", help="any other synced folder")
+    s.add_argument("--machine", help="name of this machine (default: its host name)")
     s.add_argument("--reuse-name", action="store_true",
                    help="allow a machine name already present in the sync folder (same machine set up again)")
     s.add_argument("--exclude", action="append", default=[], metavar="PATH",
@@ -726,6 +877,7 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_exclude)
     s = sub.add_parser("sync", help="link memory and archive sessions")
     s.add_argument("--quiet", action="store_true")
+    s.add_argument("--detach", action="store_true", help="return at once and sync in the background")
     s.set_defaults(func=cmd_sync)
     s = sub.add_parser("search", help="search archived sessions of every machine")
     s.add_argument("terms", nargs="+")
@@ -746,6 +898,9 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_list)
     s = sub.add_parser("status", help="show configuration and sync state")
     s.set_defaults(func=cmd_status)
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles may default to a legacy encoding
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = p.parse_args(argv)
     return args.func(args)
 
