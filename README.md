@@ -6,6 +6,8 @@
 plugin that keeps Claude's memory and your past sessions in a cloud folder you
 own.
 
+![Illustrative demo: a fix made on a Windows PC with a work account is found again on a Mac with a personal account](assets/demo.gif)
+
 Claude Code keeps its auto memory and session history on the machine where
 they were written (`~/.claude/projects/…`). Change computer and Claude starts
 from zero. This plugin puts them in a folder you already sync: iCloud Drive,
