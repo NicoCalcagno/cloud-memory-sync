@@ -1,0 +1,16 @@
+{
+  "description": "When a session ends, links memory folders to the shared folder and archives new or changed sessions. Runs detached, so it never delays exit.",
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/session-end.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "cloud-memory-sync",
+  "description": "Share Claude Code memory and session history across machines through iCloud Drive or any synced folder.",
+  "owner": { "name": "Nicolò Calcagno" },
+  "plugins": [
+    {
+      "name": "cloud-memory-sync",
+      "source": "./",
+      "description": "Share Claude Code memory across machines and search archived sessions."
+    }
+  ]
+}
